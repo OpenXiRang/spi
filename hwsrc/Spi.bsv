@@ -7,7 +7,8 @@ import SpiRegs::*;
 
 // 本包不认识任何总线：对外只给中立的 RegIf，接哪种总线由 wrap 或装配决定。
 typedef struct {
-  Bit#(0) none;
+  Bool loopback;
+  Bool dmaReq;
 } SpiCfg;
 
 // 一帧的节拍（19.9）。Lead、Tail、Rest、Gap 各数一段延时，单位都是一个 SCK 周期
@@ -24,11 +25,17 @@ interface SpiPins#(numeric type csWidth, numeric type io);
   method Action io_i((* port = "io_i" *) Bit#(io) v);
 endinterface
 
+interface SpiDmaPins;
+  (* always_ready, result = "dma_tx_req" *) method Bit#(1) tx_req;
+  (* always_ready, result = "dma_rx_req" *) method Bit#(1) rx_req;
+endinterface
+
 interface SpiIfc#(numeric type aw, numeric type dw,
                   numeric type fifoDepth, numeric type csWidth,
                   numeric type lines);
   interface RegIf#(aw, dw) regs;
   interface SpiPins#(csWidth, TMax#(2, lines)) pins;
+  interface SpiDmaPins     dma;
   (* always_ready *) method Bool irq;
 endinterface
 
@@ -36,9 +43,10 @@ module mkSpi#(SpiCfg cfg)(SpiIfc#(aw, dw, fifoDepth, csWidth, lines))
     provisos (Mul#(TDiv#(dw, 8), 8, dw), Add#(_a, 8, aw), Add#(_b, 12, dw),
               Add#(_c, 1, dw), Add#(_d, csWidth, dw), Add#(_e, 2, dw),
               Add#(_f, 4, dw), Add#(_g, 8, dw), Add#(_h, csWidth, 8), Add#(_i, 3, dw),
-              Add#(_j, TMax#(2, lines), 8));
+              Add#(_j, TMax#(2, lines), 8), Add#(_k, 32, dw));
 
-  SpiRegsIfc#(aw, dw, fifoDepth, csWidth, lines) r <- mkSpiRegs;
+  SpiRegsIfc#(aw, dw, fifoDepth, csWidth, lines) r <- mkSpiRegs(
+      SpiRegsCfg { loopback: cfg.loopback });
 
   // 去守卫按端口给：软件那一端走 always_ready 的总线方法，硬件那一端走规则。
   // 接收的入队也去守卫：带守卫时 notFull 被提到整条移位规则头上，接收队列一满
@@ -80,6 +88,14 @@ module mkSpi#(SpiCfg cfg)(SpiIfc#(aw, dw, fifoDepth, csWidth, lines))
   Reg#(Bit#(8)) rxOut <- mkReg(0);
   Bit#(8) txLevel = txIn - txOut;
   Bit#(8) rxLevel = rxIn - rxOut;
+
+  Reg#(Bit#(2))  swIrq   <- mkReg(0);
+  Wire#(Bit#(2)) irqSetW <- mkDWire(0);
+  Wire#(Bit#(2)) irqClrW <- mkDWire(0);
+
+  rule track_sw_irq;
+    swIrq <= (swIrq | irqSetW) & ~irqClrW;
+  endrule
 
   // 帧方向。fmt 本来就被 lines 门控，单线时它读回零、两个判据都不成立。
   //   dir = 1：只发，线上回来的丢掉——共享线上主机正在驱动，采到的是自己
@@ -174,6 +190,9 @@ module mkSpi#(SpiCfg cfg)(SpiIfc#(aw, dw, fifoDepth, csWidth, lines))
     endcase
   endrule
 
+  Bit#(TMax#(2, lines)) ioOutVal =
+      truncate((lsb ? shTx : (shTx >> (8 - nl))) & (multi ? ((1 << nl) - 1) : 1));
+
   rule step (st == Xfer);
     if (div != 0)
       div <= div - 1;
@@ -185,7 +204,10 @@ module mkSpi#(SpiCfg cfg)(SpiIfc#(aw, dw, fifoDepth, csWidth, lines))
       // 手册里 cssck 与 sckcs 各自那半个隐含周期由此而来。原来让 pha 去换采样与
       // 移位的先后：第一个前沿就把最高位移走，收尾那次采样也赶不上入队，收发都错一位
       // 单线只有 MISO 那一根，多线是整组；nl 与 8 的加减都在更宽的类型里做
-      Bit#(8) got = multi ? zeroExtend(ioIn) : zeroExtend(ioIn[1]);
+      Bit#(TMax#(2, lines)) sampleVec = (cfg.loopback && r.ctrl_ext_loopback == 1)
+          ? (multi ? ioOutVal : zeroExtend({ioOutVal[0], 1'b0}))
+          : ioIn;
+      Bit#(8) got = multi ? zeroExtend(sampleVec) : zeroExtend(sampleVec[1]);
       Bit#(5) nxt = zeroExtend(bitn) + fromInteger(nl);
       if (!half)
         shRx <= lsb ? ((shRx >> nl) | (got << (8 - nl))) : ((shRx << nl) | got);
@@ -207,8 +229,17 @@ module mkSpi#(SpiCfg cfg)(SpiIfc#(aw, dw, fifoDepth, csWidth, lines))
     r.rxdata_empty_in(rxq.notEmpty ? 0 : 1);
     // 19.15：发送队列**严格少于** txmark 才抬，接收队列**严格多于** rxmark 才抬。
     // 原来只看「非满」「非空」，两个门限寄存器压根不存在。
-    r.ip_txwm_in(txLevel < zeroExtend(r.txmark) ? 1 : 0);
-    r.ip_rxwm_in(rxLevel > zeroExtend(r.rxmark) ? 1 : 0);
+    r.ip_txwm_in((txLevel < zeroExtend(r.txmark) || swIrq[0] == 1) ? 1 : 0);
+    r.ip_rxwm_in((rxLevel > zeroExtend(r.rxmark) || swIrq[1] == 1) ? 1 : 0);
+  endrule
+
+  Bit#(8) f8 = fromInteger(valueOf(fifoDepth));
+  Bit#(8) c8 = fromInteger(valueOf(csWidth));
+  Bit#(8) l8 = fromInteger(valueOf(lines));
+  rule drive_id;
+    r.arch_id_in(32'h0600_0005);
+    r.cap_in({ f8, c8, l8, 6'h0, pack(cfg.dmaReq), pack(cfg.loopback) });
+    r.version_in(32'h0001_0000);
   endrule
 
   // swacc：软件读过 rxdata 就弹一个
@@ -219,7 +250,17 @@ module mkSpi#(SpiCfg cfg)(SpiIfc#(aw, dw, fifoDepth, csWidth, lines))
 
   Bit#(1) phase = pack(half);
 
-  interface regs = r.regs;
+  interface RegIf regs;
+    method ActionValue#(RegRsp#(dw)) access(RegReq#(aw, dw) req);
+      if (req.write && req.wstrb[0] == 1) begin
+        Bit#(8) a = truncate(req.addr);
+        if (a == 8'h78) irqSetW <= req.wdata[1:0];
+        if (a == 8'h7C) irqClrW <= req.wdata[1:0];
+      end
+      let rsp <- r.regs.access(req);
+      return rsp;
+    endmethod
+  endinterface
   interface SpiPins pins;
     method Bit#(1) sck = (st == Xfer) ? (r.sckmode_pol ^ r.sckmode_pha ^ phase)
                                       : r.sckmode_pol;
@@ -227,15 +268,18 @@ module mkSpi#(SpiCfg cfg)(SpiIfc#(aw, dw, fifoDepth, csWidth, lines))
     // 软件改 csdef 就能自己控片选
     method Bit#(csWidth) cs_n = (csOn && r.csmode != 3) ? csAct : r.csdef;
     // 高位先出取顶上 nl 位，低位先出取底下 nl 位；单线只驱 IO0
-    method Bit#(TMax#(2, lines)) io_o =
-        truncate((lsb ? shTx : (shTx >> (8 - nl))) & (multi ? ((1 << nl) - 1) : 1));
+    method Bit#(TMax#(2, lines)) io_o = ioOutVal;
     // 共享一组 IO 时收方向要全放开，否则主机与从机对着驱动；单线只驱 MOSI
     method Bit#(TMax#(2, lines)) io_oe = multi ? (recvOnly ? 0 : '1) : 1;
     method Action io_i(Bit#(TMax#(2, lines)) v); ioIn._write(v); endmethod
   endinterface
+  interface SpiDmaPins dma;
+    method Bit#(1) tx_req = pack(cfg.dmaReq && txLevel < zeroExtend(r.txmark));
+    method Bit#(1) rx_req = pack(cfg.dmaReq && rxLevel > zeroExtend(r.rxmark));
+  endinterface
   // 与喂给 ip 的是同一个表达式
-  method Bool irq = ((r.ie_txwm == 1) && txLevel < zeroExtend(r.txmark))
-                 || ((r.ie_rxwm == 1) && rxLevel > zeroExtend(r.rxmark));
+  method Bool irq = ((r.ie_txwm == 1) && (txLevel < zeroExtend(r.txmark) || swIrq[0] == 1))
+                 || ((r.ie_rxwm == 1) && (rxLevel > zeroExtend(r.rxmark) || swIrq[1] == 1));
 endmodule
 
 endpackage

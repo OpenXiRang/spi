@@ -1,12 +1,12 @@
 name: spi
 version: 0.1.0
-spec: '0.1'
+spec: '0.3'
 kind: ip
 lang: bsv
 identity:
   slug: spi-tapeout-bsv
   display_name: SPI master
-  summary: SPI master, one to eight data lines.
+  summary: SPI master, one to eight data lines, with internal loopback and DMA support.
   category: peripheral
   subcategories:
   - spi
@@ -44,9 +44,26 @@ params:
     - 4
     - 8
     default: 1
+features:
+  loopback:
+    type: bool
+    default: false
+  dmaReq:
+    type: bool
+    default: false
 test:
   unused:
   - fmt_proto
+  - irq_set_txwm
+  - irq_set_rxwm
+  - irq_clr_txwm
+  - irq_clr_rxwm
+  extra:
+  - fifoDepth: 8
+    csWidth: 2
+    lines: 4
+    loopback: true
+    dmaReq: true
 emit:
 - kind: bsv
   package: Spi
@@ -61,92 +78,12 @@ emit:
     - csWidth
     - knob: lines
       min: 2
+  - name: dma
+    type: SpiDmaPins
+    when:
+      dmaReq: true
 - kind: verilog-flat
   bus: apb4
 deps:
   hwcore: ^0.1
   amba: ^0.1
-area:
-  base:
-    per: fifoDepth
-    points:
-      '1': 2437.96
-      '8': 4034.24
-      '64': 14830.2
-  params:
-    csWidth:
-      points:
-        '1': 0.0
-        '8': 456.4
-    lines:
-      points:
-        '1': 0.0
-        '2': 248.92
-        '4': 210.0
-        '8': 57.96
-  margin: 0.028
-  model: points-additive
-  error:
-    bound: 0.028
-    sign: over
-    note: first measured by ran recal --init at the range ends and the default 
-      of each parameter; the margin is the worst underestimate at 3 off-grid 
-      probes
-  measured:
-  - at:
-      fifoDepth: 1
-      csWidth: 1
-      lines: 1
-    um2: 2437.96
-  - at:
-      fifoDepth: 8
-      csWidth: 1
-      lines: 1
-    um2: 4034.24
-  - at:
-      fifoDepth: 64
-      csWidth: 1
-      lines: 1
-    um2: 14830.2
-  - at:
-      fifoDepth: 8
-      csWidth: 8
-      lines: 1
-    um2: 4490.64
-  - at:
-      fifoDepth: 8
-      csWidth: 1
-      lines: 2
-    um2: 4283.16
-  - at:
-      fifoDepth: 8
-      csWidth: 1
-      lines: 4
-    um2: 4244.24
-  - at:
-      fifoDepth: 8
-      csWidth: 1
-      lines: 8
-    um2: 4092.2
-  - at:
-      fifoDepth: 4
-      csWidth: 1
-      lines: 1
-    um2: 3172.4
-  - at:
-      fifoDepth: 36
-      csWidth: 1
-      lines: 1
-    um2: 9693.32
-  - at:
-      fifoDepth: 8
-      csWidth: 4
-      lines: 1
-    um2: 4249.56
-  corner:
-    tool: ecc
-    pdk: ics55
-    freq_mhz: 100
-    measured: '2026-09-22'
-    toolchain: bsc 2026.01 · yosys 0.68+195 · ecc 0.1.0a11
-    gen_digest: sha256:059af98dfef7514a

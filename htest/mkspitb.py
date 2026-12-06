@@ -24,6 +24,8 @@ k = cfg.get("knobs", {})
 depth = int(k.get("fifoDepth", 8))
 csw = int(k.get("csWidth", 1))
 lines = int(k.get("lines", 1))
+loopback_en = bool(k.get("loopback", False))
+dma_req = bool(k.get("dmaReq", False))
 multi = lines > 1          # 多线共享一组双向 IO，单线是分开的 MOSI 与 MISO
 STEPS = -(-8 // lines)     # 一帧八位要走几拍
 iow = max(2, lines)        # 单线要 MOSI 与 MISO 两根，多线是共享的一组
@@ -104,7 +106,7 @@ if multi:
       $display("FAIL lsb first loops back %02h, want a5", x.rdata[7:0]);
       bad <= True;
     end
-    ph <= Done;
+    ph <= IdArch;
   endrule
 '''
     verdict = ("loopback both ways round and at pha=1, chip select default level and hold release, "
@@ -112,7 +114,7 @@ if multi:
                f"{STEPS} beats on {lines} lines")
 else:
     dir_phase = '''  rule dirSet (ph == DirSet);
-    ph <= Done;                      // 单线时帧格式寄存器不存在
+    ph <= IdArch;                      // 单线时帧格式寄存器不存在
   endrule
 '''
     verdict = ("loopback at both phases, chip select default level and hold release, "
@@ -467,12 +469,17 @@ typedef enum {{ Setup, Send, Recv, WmA, WmB, WmC, WmD, WmE,
                HoldA, HoldB, HoldC, HoldD, HoldE, HoldF, HoldG, HoldH, HoldI,
                HoldJ, HoldJ2, HoldJ3, HoldK, HoldL, HoldM, Flush2,
                {run_names}, TmChk, Flush3, OvfM, OvfA, OvfB, OvfC, Flush4,
-               DirSet, DirWait, DirCheck, LsbSet, LsbWait, LsbCheck, Done }}
+               DirSet, DirWait, DirCheck, LsbSet, LsbWait, LsbCheck,
+               IdArch, IdCap, IdVer,
+               IrqEn, IrqSet, IrqSetChk, IrqClr, IrqClrChk,
+               LoopSet, LoopWait, LoopChk, Done }}
   Phase deriving (Bits, Eq);
 
 (* synthesize *)
 module mkSpi{label}Tb(Empty);
-  SpiIfc#(8, 32, {depth}, {csw}, {lines}) sp <- mkSpi(SpiCfg {{ none: 0 }});
+  SpiIfc#(8, 32, {depth}, {csw}, {lines}) sp <- mkSpi(SpiCfg {{
+      loopback: {"True" if loopback_en else "False"},
+      dmaReq: {"True" if dma_req else "False"} }});
 
   Reg#(Phase)    ph   <- mkReg(Setup);
   Reg#(Bit#(16)) s    <- mkReg(0);
@@ -483,6 +490,7 @@ module mkSpi{label}Tb(Empty);
   Reg#(Bit#(32)) cyc  <- mkConfigReg(0);
   Reg#(Bool)     bad  <- mkReg(False);
   Reg#(Bool)     sawCs <- mkReg(False);
+  Reg#(Bool)     extBreak <- mkReg(False);
 
   // 自环：IO0 出去的接回 IO1
   Reg#(Bool) csNow  <- mkReg(False);
@@ -513,7 +521,7 @@ module mkSpi{label}Tb(Empty);
 
   rule loop;
     Bit#({iow}) o = sp.pins.io_o;
-    sp.pins.io_i({loopback});
+    sp.pins.io_i(extBreak ? 0 : {loopback});
     if (sp.pins.cs_n != '1) sawCs <= True;
     // 片选的快照：读 cs_n 的规则不能同时写寄存器（会被判永不触发），
     // 所以在这里打一拍，检查规则只看寄存器
@@ -756,6 +764,95 @@ module mkSpi{label}Tb(Empty);
     let x <- sp.regs.access(RegReq {{ addr: rRXDATA, write: False,
                                       wdata: 0, wstrb: 4'hF }});
     if (x.rdata[31] == 1) begin ph <= DirSet; s <= 0; end
+  endrule
+
+  rule idArch (ph == IdArch);
+    let x <- sp.regs.access(RegReq {{ addr: 8'hF4, write: False, wdata: 0, wstrb: 4'hF }});
+    if (x.rdata != 32'h0600_0005) begin
+      $display("FAIL arch_id=%08h, want 06000005", x.rdata);
+      bad <= True;
+    end
+    ph <= IdCap;
+  endrule
+
+  rule idCap (ph == IdCap);
+    let x <- sp.regs.access(RegReq {{ addr: 8'hF8, write: False, wdata: 0, wstrb: 4'hF }});
+    Bit#(8) f8 = fromInteger({depth});
+    Bit#(8) c8 = fromInteger({csw});
+    Bit#(8) l8 = fromInteger({lines});
+    Bit#(32) wantCap = {{ f8, c8, l8, 6'h0,
+      1'b{"1" if dma_req else "0"}, 1'b{"1" if loopback_en else "0"} }};
+    if (x.rdata != wantCap) begin
+      $display("FAIL cap=%08h, want %08h", x.rdata, wantCap);
+      bad <= True;
+    end
+    ph <= IdVer;
+  endrule
+
+  rule idVer (ph == IdVer);
+    let x <- sp.regs.access(RegReq {{ addr: 8'hFC, write: False, wdata: 0, wstrb: 4'hF }});
+    if (x.rdata != 32'h0001_0000) begin
+      $display("FAIL version=%08h, want 00010000", x.rdata);
+      bad <= True;
+    end
+    ph <= IrqEn;
+  endrule
+
+  rule irqEn (ph == IrqEn);
+    wr(8'h70, 32'h2); // enable rxwm irq
+    ph <= IrqSet;
+  endrule
+
+  rule irqSet (ph == IrqSet);
+    wr(8'h78, 32'h2);
+    ph <= IrqSetChk;
+  endrule
+
+  rule irqSetChk (ph == IrqSetChk);
+    if (!sp.irq) begin
+      $display("FAIL irq_set did not assert irq");
+      bad <= True;
+    end
+    ph <= IrqClr;
+  endrule
+
+  rule irqClr (ph == IrqClr);
+    wr(8'h7C, 32'h2);
+    ph <= IrqClrChk;
+  endrule
+
+  rule irqClrChk (ph == IrqClrChk);
+    if (sp.irq) begin
+      $display("FAIL irq_clr did not deassert irq");
+      bad <= True;
+    end
+    ph <= {"LoopSet" if loopback_en else "Done"};
+    s  <= 0;
+  endrule
+
+  rule loopSet (ph == LoopSet);
+    case (s)
+      0: begin extBreak <= True; wr(8'h40, 0); end // single line, msb first, dir=0
+      1: wr(8'h80, 1);        // internal loopback = 1
+      2: wr(rTXDATA, 32'hA5);
+      default: begin ph <= LoopWait; end
+    endcase
+    if (s < 3) s <= s + 1; else s <= 0;
+  endrule
+
+  rule loopWait (ph == LoopWait);
+    if (s > {QUIET}) begin ph <= LoopChk; s <= 0; end
+    else s <= s + 1;
+  endrule
+
+  rule loopChk (ph == LoopChk);
+    let x <- sp.regs.access(RegReq {{ addr: rRXDATA, write: False, wdata: 0, wstrb: 4'hF }});
+    if (x.rdata[31] == 1 || x.rdata[7:0] != 8'hA5) begin
+      $display("FAIL internal loopback got empty=%0d data=%02h, want 0 A5",
+               x.rdata[31], x.rdata[7:0]);
+      bad <= True;
+    end
+    ph <= Done;
   endrule
 
   rule fin (ph == Done);
