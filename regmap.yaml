@@ -73,6 +73,22 @@ regs:
     desc: receive watermark threshold
     fields: [ { name: val, bits: "2:0", sw: rw, hw: r, reset: 0 } ]
 
+  - name: fctrl
+    offset: 0x60
+    desc: flash direct-mapped XIP control
+    feature: xip
+    fields: [ { name: en, bits: "0:0", sw: rw, hw: r, reset: 0 } ]
+
+  - name: ffmt
+    offset: 0x64
+    desc: flash XIP instruction format
+    feature: xip
+    fields:
+      - { name: cmd_en,   bits: "0:0",   sw: rw, hw: r, reset: 1 }
+      - { name: addr_len, bits: "3:1",   sw: rw, hw: r, reset: 3 }
+      - { name: pad_cnt,  bits: "7:4",   sw: rw, hw: r, reset: 0 }
+      - { name: cmd_code, bits: "23:16", sw: rw, hw: r, reset: 0x03 }
+
   - name: ie
     offset: 0x70
     desc: interrupt enable

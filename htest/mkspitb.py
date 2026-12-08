@@ -26,6 +26,7 @@ csw = int(k.get("csWidth", 1))
 lines = int(k.get("lines", 1))
 loopback_en = bool(k.get("loopback", False))
 dma_req = bool(k.get("dmaReq", False))
+xip_en = bool(k.get("xip", False))
 multi = lines > 1          # 多线共享一组双向 IO，单线是分开的 MOSI 与 MISO
 STEPS = -(-8 // lines)     # 一帧八位要走几拍
 iow = max(2, lines)        # 单线要 MOSI 与 MISO 两根，多线是共享的一组
@@ -472,14 +473,18 @@ typedef enum {{ Setup, Send, Recv, WmA, WmB, WmC, WmD, WmE,
                DirSet, DirWait, DirCheck, LsbSet, LsbWait, LsbCheck,
                IdArch, IdCap, IdVer,
                IrqEn, IrqSet, IrqSetChk, IrqClr, IrqClrChk,
-               LoopSet, LoopWait, LoopChk, Done }}
+               LoopSet, LoopWait, LoopChk,
+               XipDisErr, XipDisWait, XipEnable, XipRd03A, XipRd03W,
+               XipRd03B, XipRd03BW, XipWrErr, XipWrWait, XipCfg0B,
+               XipRd0B, XipRd0BW, XipRecov, XipRecovWait, XipRecovChk, Done }}
   Phase deriving (Bits, Eq);
 
 (* synthesize *)
 module mkSpi{label}Tb(Empty);
   SpiIfc#(8, 32, {depth}, {csw}, {lines}) sp <- mkSpi(SpiCfg {{
       loopback: {"True" if loopback_en else "False"},
-      dmaReq: {"True" if dma_req else "False"} }});
+      dmaReq: {"True" if dma_req else "False"},
+      xip: {"True" if xip_en else "False"} }});
 
   Reg#(Phase)    ph   <- mkReg(Setup);
   Reg#(Bit#(16)) s    <- mkReg(0);
@@ -519,9 +524,99 @@ module mkSpi{label}Tb(Empty);
   Reg#(Bit#(32)) mPerF    <- mkReg(0);
 {slots}
 
+  // Behavioral SPI NOR flash model (supports 0x03 read and 0x0B fast read with 8 dummy clocks)
+  Reg#(Bool)     xipFlashMode <- mkReg(False);
+  Reg#(Bit#(1))  flCsPrev     <- mkReg(1);
+  Reg#(Bit#(1))  flSckPrev    <- mkReg(0);
+  Reg#(Bit#(2))  flSt         <- mkReg(0); // 0=cmd, 1=addr, 2=dummy, 3=data
+  Reg#(Bit#(6))  flCnt        <- mkReg(0);
+  Reg#(Bit#(8))  flCmd        <- mkReg(0);
+  Reg#(Bit#(24)) flAddr       <- mkReg(0);
+  Reg#(Bit#(1))  flMiso       <- mkReg(0);
+  Reg#(Bit#(32)) xipGot       <- mkReg(0);
+  Reg#(Bool)     xipGotErr    <- mkReg(False);
+  Reg#(Bool)     xipSend[2]   <- mkCReg(2, False);
+  Reg#(Bool)     xipRspDone[2]<- mkCReg(2, False);
+  Reg#(Bool)     xipWrReg     <- mkReg(False);
+  Reg#(Bit#(24)) xipAddrReg   <- mkReg(0);
+
+  function Bit#(8) flashRomByte(Bit#(24) a);
+    Bit#(24) wa = a & 24'hFFFFFC;
+    Bit#(32) w  = {{ 8'hA5, wa[23:16], wa[15:8], wa[7:0] ^ 8'h3C }};
+    case (a[1:0])
+      0: return w[7:0];
+      1: return w[15:8];
+      2: return w[23:16];
+      default: return w[31:24];
+    endcase
+  endfunction
+
+  rule flash_spi_slave ({"True" if xip_en else "False"} && xipFlashMode);
+    Bit#(1) csNow  = sp.pins.cs_n[0];
+    Bit#(1) sckNow = sp.pins.sck;
+    Bit#(1) mosi   = sp.pins.io_o[0];
+    flCsPrev  <= csNow;
+    flSckPrev <= sckNow;
+
+    if (csNow == 1 || (flCsPrev == 1 && csNow == 0)) begin
+      flSt   <= 0;
+      flCnt  <= 0;
+      flMiso <= 0;
+    end else if (flSckPrev == 0 && sckNow == 1) begin
+      if (flSt == 0) begin
+        Bit#(8) nc = {{ flCmd[6:0], mosi }};
+        flCmd <= nc;
+        if (flCnt == 7) begin
+          flCnt <= 0;
+          flSt  <= 1;
+        end else begin
+          flCnt <= flCnt + 1;
+        end
+      end else if (flSt == 1) begin
+        Bit#(24) na = {{ flAddr[22:0], mosi }};
+        flAddr <= na;
+        if (flCnt == 23) begin
+          flCnt <= 0;
+          flSt  <= (flCmd == 8'h0B) ? 2 : 3;
+        end else begin
+          flCnt <= flCnt + 1;
+        end
+      end else if (flSt == 2) begin
+        if (flCnt == 7) begin
+          flCnt <= 0;
+          flSt  <= 3;
+        end else begin
+          flCnt <= flCnt + 1;
+        end
+      end else begin
+        flCnt <= flCnt + 1;
+      end
+    end else if (flSckPrev == 1 && sckNow == 0) begin
+      if (flSt == 3) begin
+        Bit#(24) ba = flAddr + zeroExtend(flCnt[5:3]);
+        Bit#(8)  bv = flashRomByte(ba);
+        Bit#(3)  bi = 3'd7 - flCnt[2:0];
+        flMiso <= bv[bi];
+      end
+    end
+  endrule
+
+  rule drive_xip_bus;
+    Bool fire = xipSend[0] && sp.xip.ready;
+    sp.xip.req(fire, RegReq {{ addr: xipAddrReg, write: xipWrReg, wdata: 32'hDEAD_BEEF, wstrb: 4'hF }});
+    if (fire) xipSend[0] <= False;
+  endrule
+
+  rule catch_xip_rsp (sp.xip.rspValid);
+    xipGot        <= sp.xip.rsp.rdata;
+    xipGotErr     <= sp.xip.rsp.err;
+    xipRspDone[1] <= True;
+  endrule
+
   rule loop;
     Bit#({iow}) o = sp.pins.io_o;
-    sp.pins.io_i(extBreak ? 0 : {loopback});
+    Bit#({iow}) xipIn = zeroExtend({{flMiso, 1'b0}});
+    sp.pins.io_i(xipFlashMode ? xipIn : (extBreak ? 0 : {loopback}));
     if (sp.pins.cs_n != '1) sawCs <= True;
     // 片选的快照：读 cs_n 的规则不能同时写寄存器（会被判永不触发），
     // 所以在这里打一拍，检查规则只看寄存器
@@ -780,8 +875,8 @@ module mkSpi{label}Tb(Empty);
     Bit#(8) f8 = fromInteger({depth});
     Bit#(8) c8 = fromInteger({csw});
     Bit#(8) l8 = fromInteger({lines});
-    Bit#(32) wantCap = {{ f8, c8, l8, 6'h0,
-      1'b{"1" if dma_req else "0"}, 1'b{"1" if loopback_en else "0"} }};
+    Bit#(32) wantCap = {{ f8, c8, l8, 5'h0,
+      1'b{"1" if xip_en else "0"}, 1'b{"1" if dma_req else "0"}, 1'b{"1" if loopback_en else "0"} }};
     if (x.rdata != wantCap) begin
       $display("FAIL cap=%08h, want %08h", x.rdata, wantCap);
       bad <= True;
@@ -826,7 +921,7 @@ module mkSpi{label}Tb(Empty);
       $display("FAIL irq_clr did not deassert irq");
       bad <= True;
     end
-    ph <= {"LoopSet" if loopback_en else "Done"};
+    ph <= {"LoopSet" if loopback_en else ("XipDisErr" if xip_en else "Done")};
     s  <= 0;
   endrule
 
@@ -849,6 +944,126 @@ module mkSpi{label}Tb(Empty);
     let x <- sp.regs.access(RegReq {{ addr: rRXDATA, write: False, wdata: 0, wstrb: 4'hF }});
     if (x.rdata[31] == 1 || x.rdata[7:0] != 8'hA5) begin
       $display("FAIL internal loopback got empty=%0d data=%02h, want 0 A5",
+               x.rdata[31], x.rdata[7:0]);
+      bad <= True;
+    end
+    ph <= {"XipDisErr" if xip_en else "Done"};
+  endrule
+
+  // ---- Flash XIP verification phases ----
+  rule xipDisErr (ph == XipDisErr);
+    xipFlashMode <= True;
+    extBreak     <= False;
+    xipAddrReg   <= 24'h000000;
+    xipWrReg     <= False;
+    xipSend[1]   <= True;
+    ph <= XipDisWait;
+  endrule
+
+  rule xipDisWait (ph == XipDisWait && xipRspDone[0]);
+    xipRspDone[0] <= False;
+    if (!xipGotErr) begin
+      $display("FAIL XIP read with fctrl.en=0 did not return err");
+      bad <= True;
+    end
+    ph <= XipEnable;
+  endrule
+
+  rule xipEnable (ph == XipEnable);
+    wr(8'h60, 32'h1); // fctrl.en = 1
+    ph <= XipRd03A;
+  endrule
+
+  rule xipRd03A (ph == XipRd03A);
+    xipAddrReg <= 24'h000000;
+    xipWrReg   <= False;
+    xipSend[1] <= True;
+    ph <= XipRd03W;
+  endrule
+
+  rule xipRd03W (ph == XipRd03W && xipRspDone[0]);
+    xipRspDone[0] <= False;
+    if (xipGotErr || xipGot != 32'hA500_003C) begin
+      $display("FAIL XIP 0x03 read 0x000000 err=%0d got=%08h want A500003C", xipGotErr, xipGot);
+      bad <= True;
+    end
+    ph <= XipRd03B;
+  endrule
+
+  rule xipRd03B (ph == XipRd03B);
+    xipAddrReg <= 24'h000104;
+    xipWrReg   <= False;
+    xipSend[1] <= True;
+    ph <= XipRd03BW;
+  endrule
+
+  rule xipRd03BW (ph == XipRd03BW && xipRspDone[0]);
+    xipRspDone[0] <= False;
+    if (xipGotErr || xipGot != 32'hA500_0138) begin
+      $display("FAIL XIP 0x03 read 0x000104 err=%0d got=%08h want A5000138", xipGotErr, xipGot);
+      bad <= True;
+    end
+    ph <= XipWrErr;
+  endrule
+
+  rule xipWrErr (ph == XipWrErr);
+    xipAddrReg <= 24'h000104;
+    xipWrReg   <= True;
+    xipSend[1] <= True;
+    ph <= XipWrWait;
+  endrule
+
+  rule xipWrWait (ph == XipWrWait && xipRspDone[0]);
+    xipRspDone[0] <= False;
+    if (!xipGotErr) begin
+      $display("FAIL XIP write did not return err");
+      bad <= True;
+    end
+    ph <= XipCfg0B;
+  endrule
+
+  rule xipCfg0B (ph == XipCfg0B);
+    wr(8'h64, 32'h000B_0087); // cmd_code=0x0B, pad_cnt=8, addr_len=3, cmd_en=1
+    ph <= XipRd0B;
+  endrule
+
+  rule xipRd0B (ph == XipRd0B);
+    xipAddrReg <= 24'h123458;
+    xipWrReg   <= False;
+    xipSend[1] <= True;
+    ph <= XipRd0BW;
+  endrule
+
+  rule xipRd0BW (ph == XipRd0BW && xipRspDone[0]);
+    xipRspDone[0] <= False;
+    if (xipGotErr || xipGot != 32'hA512_3464) begin
+      $display("FAIL XIP 0x0B fast read 0x123458 err=%0d got=%08h want A5123464", xipGotErr, xipGot);
+      bad <= True;
+    end
+    ph <= XipRecov;
+    s  <= 0;
+  endrule
+
+  rule xipRecov (ph == XipRecov);
+    case (s)
+      0: begin wr(8'h60, 0); xipFlashMode <= False; extBreak <= False; end // fctrl.en = 0
+      1: wr(8'h80, 0);                                                    // internal loopback = 0
+      2: wr(8'h40, 0);                                                    // single line, msb first, dir=0
+      3: wr(rTXDATA, 32'h5A);
+      default: ph <= XipRecovWait;
+    endcase
+    if (s < 4) s <= s + 1; else s <= 0;
+  endrule
+
+  rule xipRecovWait (ph == XipRecovWait);
+    if (s > {QUIET}) begin ph <= XipRecovChk; s <= 0; end
+    else s <= s + 1;
+  endrule
+
+  rule xipRecovChk (ph == XipRecovChk);
+    let x <- sp.regs.access(RegReq {{ addr: rRXDATA, write: False, wdata: 0, wstrb: 4'hF }});
+    if (x.rdata[31] == 1 || x.rdata[7:0] != 8'h5A) begin
+      $display("FAIL XIP exit FIFO loopback got empty=%0d data=%02h, want 0 5A",
                x.rdata[31], x.rdata[7:0]);
       bad <= True;
     end

@@ -51,6 +51,9 @@ features:
   dmaReq:
     type: bool
     default: false
+  xip:
+    type: bool
+    default: false
 test:
   unused:
   - fmt_proto
@@ -64,6 +67,13 @@ test:
     lines: 4
     loopback: true
     dmaReq: true
+    xip: true
+  - fifoDepth: 8
+    csWidth: 1
+    lines: 1
+    loopback: true
+    dmaReq: false
+    xip: true
 emit:
 - kind: bsv
   package: Spi
@@ -82,6 +92,13 @@ emit:
     type: SpiDmaPins
     when:
       dmaReq: true
+  - name: xip
+    type: RegTarget
+    targs:
+    - 24
+    - 32
+    when:
+      xip: true
 - kind: verilog-flat
   bus: apb4
 deps:

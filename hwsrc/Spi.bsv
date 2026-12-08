@@ -9,10 +9,12 @@ import SpiRegs::*;
 typedef struct {
   Bool loopback;
   Bool dmaReq;
+  Bool xip;
 } SpiCfg;
 
 // 一帧的节拍（19.9）。Lead、Tail、Rest、Gap 各数一段延时，单位都是一个 SCK 周期
 typedef enum { Idle, Lead, Load, Xfer, Tail, Rest, Gap } Beat deriving (Bits, Eq);
+typedef enum { XipIdle, XipLead, XipCmd, XipAddr, XipDummy, XipData, XipTail, XipRespond } XipBeat deriving (Bits, Eq);
 
 // 数据线根数由 lines 定，但单线与双线用的是分开的 MOSI 与 MISO，所以至少两根：
 // 单线 MOSI=IO0、MISO=IO1，四线八线是一组双向的 IO。
@@ -33,9 +35,10 @@ endinterface
 interface SpiIfc#(numeric type aw, numeric type dw,
                   numeric type fifoDepth, numeric type csWidth,
                   numeric type lines);
-  interface RegIf#(aw, dw) regs;
+  interface RegIf#(aw, dw)      regs;
   interface SpiPins#(csWidth, TMax#(2, lines)) pins;
-  interface SpiDmaPins     dma;
+  interface SpiDmaPins          dma;
+  interface RegTarget#(24, 32)  xip;
   (* always_ready *) method Bool irq;
 endinterface
 
@@ -43,10 +46,11 @@ module mkSpi#(SpiCfg cfg)(SpiIfc#(aw, dw, fifoDepth, csWidth, lines))
     provisos (Mul#(TDiv#(dw, 8), 8, dw), Add#(_a, 8, aw), Add#(_b, 12, dw),
               Add#(_c, 1, dw), Add#(_d, csWidth, dw), Add#(_e, 2, dw),
               Add#(_f, 4, dw), Add#(_g, 8, dw), Add#(_h, csWidth, 8), Add#(_i, 3, dw),
-              Add#(_j, TMax#(2, lines), 8), Add#(_k, 32, dw));
+              Add#(_j, TMax#(2, lines), 8), Add#(_k, 32, dw),
+              Add#(_l, 1, TMax#(2, lines)));
 
   SpiRegsIfc#(aw, dw, fifoDepth, csWidth, lines) r <- mkSpiRegs(
-      SpiRegsCfg { loopback: cfg.loopback });
+      SpiRegsCfg { loopback: cfg.loopback, xip: cfg.xip });
 
   // 去守卫按端口给：软件那一端走 always_ready 的总线方法，硬件那一端走规则。
   // 接收的入队也去守卫：带守卫时 notFull 被提到整条移位规则头上，接收队列一满
@@ -64,6 +68,21 @@ module mkSpi#(SpiCfg cfg)(SpiIfc#(aw, dw, fifoDepth, csWidth, lines))
   Reg#(Bit#(8))   shRx  <- mkReg(0);
   Reg#(Bool)      txPend <- mkReg(False);
   Wire#(Bit#(TMax#(2, lines))) ioIn <- mkBypassWire;
+
+  Wire#(Bool)            xipV     <- mkDWire(False);
+  Wire#(RegReq#(24, 32)) xipQ     <- mkDWire(unpack(0));
+  Reg#(XipBeat)          xipSt    <- mkConfigReg(XipIdle);
+  Reg#(Bit#(12))         xipDiv   <- mkReg(0);
+  Reg#(Bool)             xipHalf  <- mkConfigReg(False);
+  Reg#(Bit#(6))          xipCnt   <- mkReg(0);
+  Reg#(Bit#(3))          xipBit   <- mkReg(0);
+  Reg#(Bit#(2))          xipByte  <- mkReg(0);
+  Reg#(Bit#(8))          xipCmdSh <- mkReg(0);
+  Reg#(Bit#(32))         xipAddrSh<- mkReg(0);
+  Reg#(Bit#(8))          xipRxByte<- mkReg(0);
+  Reg#(Bit#(32))         xipData  <- mkReg(0);
+  Reg#(Bool)             xipAnsV  <- mkConfigReg(False);
+  Reg#(RegRsp#(32))      xipAnsR  <- mkReg(unpack(0));
 
   // 每拍走几位。单线是经典四线 SPI（MOSI 出、MISO 进），多线共享一组双向 IO
   Integer nl = valueOf(lines);
@@ -133,7 +152,8 @@ module mkSpi#(SpiCfg cfg)(SpiIfc#(aw, dw, fifoDepth, csWidth, lines))
   endrule
 
   // 该放的先放；有帧要发时，没按着就按下再数 cssck，按着或 OFF 就直接装帧
-  rule idle (st == Idle);
+  // fctrl.en == 1 时由 XIP 引擎独占引脚，普通 FIFO 发送暂停在 Idle
+  rule idle (st == Idle && !(cfg.xip && r.fctrl_en == 1));
     if (csOn && (csDrop[1] || !keep)) begin
       st   <= Tail;
       dly  <= r.delay0_sckcs;
@@ -238,9 +258,138 @@ module mkSpi#(SpiCfg cfg)(SpiIfc#(aw, dw, fifoDepth, csWidth, lines))
   Bit#(8) l8 = fromInteger(valueOf(lines));
   rule drive_id;
     r.arch_id_in(32'h0600_0005);
-    r.cap_in({ f8, c8, l8, 6'h0, pack(cfg.dmaReq), pack(cfg.loopback) });
+    r.cap_in({ f8, c8, l8, 5'h0, pack(cfg.xip), pack(cfg.dmaReq), pack(cfg.loopback) });
     r.version_in(32'h0001_0000);
   endrule
+
+  // ---- Flash XIP 引擎 ----
+  Bool xipEnabled  = cfg.xip && (r.fctrl_en == 1);
+  Bool xipBusReady = (st == Idle) && !csOn && !txq.notEmpty;
+  Bool xipCanRun   = (xipSt == XipIdle) && (!xipEnabled || xipBusReady);
+
+  Bit#(3) effAddrLen = (r.ffmt_addr_len > 4) ? 4 : r.ffmt_addr_len;
+  Bit#(6) totAddrBits = zeroExtend(effAddrLen) << 3;
+  XipBeat afterAddr = (r.ffmt_pad_cnt != 0) ? XipDummy : XipData;
+  XipBeat afterCmd  = (effAddrLen != 0) ? XipAddr : afterAddr;
+  XipBeat afterLead = (r.ffmt_cmd_en == 1) ? XipCmd : afterCmd;
+
+  rule xip_accept (xipCanRun && xipV);
+    if (!xipEnabled || xipQ.write) begin
+      xipAnsV <= True;
+      xipAnsR <= regErr;
+      xipSt   <= XipRespond;
+    end else begin
+      Bit#(24) alignAddr = { xipQ.addr[23:2], 2'b00 };
+      Bit#(32) aSh = case (effAddrLen)
+                       1: { alignAddr[7:0],  24'h0 };
+                       2: { alignAddr[15:0], 16'h0 };
+                       3: { alignAddr[23:0],  8'h0 };
+                       4: { 8'h0, alignAddr[23:0] };
+                       default: 0;
+                     endcase;
+      xipCmdSh  <= r.ffmt_cmd_code;
+      xipAddrSh <= aSh;
+      xipDiv    <= r.sckdiv;
+      xipHalf   <= False;
+      xipCnt    <= 0;
+      xipBit    <= 0;
+      xipByte   <= 0;
+      xipData   <= 0;
+      xipSt     <= XipLead;
+    end
+  endrule
+
+  rule xip_lead (cfg.xip && xipSt == XipLead);
+    if (xipDiv != 0) xipDiv <= xipDiv - 1;
+    else begin
+      xipDiv  <= r.sckdiv;
+      xipHalf <= False;
+      xipSt   <= afterLead;
+    end
+  endrule
+
+  rule xip_step (cfg.xip && (xipSt == XipCmd || xipSt == XipAddr || xipSt == XipDummy || xipSt == XipData));
+    if (xipDiv != 0) begin
+      xipDiv <= xipDiv - 1;
+    end else begin
+      xipDiv  <= r.sckdiv;
+      xipHalf <= !xipHalf;
+      if (xipHalf) begin
+        case (xipSt)
+          XipCmd: begin
+            if (xipBit == 7) begin
+              xipBit <= 0;
+              xipCnt <= 0;
+              xipSt  <= afterCmd;
+            end else begin
+              xipBit   <= xipBit + 1;
+              xipCmdSh <= xipCmdSh << 1;
+            end
+          end
+          XipAddr: begin
+            if (xipCnt + 1 >= totAddrBits) begin
+              xipCnt <= 0;
+              xipSt  <= afterAddr;
+            end else begin
+              xipCnt    <= xipCnt + 1;
+              xipAddrSh <= xipAddrSh << 1;
+            end
+          end
+          XipDummy: begin
+            if (xipCnt + 1 >= zeroExtend(r.ffmt_pad_cnt)) begin
+              xipCnt  <= 0;
+              xipBit  <= 0;
+              xipByte <= 0;
+              xipSt   <= XipData;
+            end else begin
+              xipCnt <= xipCnt + 1;
+            end
+          end
+          XipData: begin
+            Bit#(1) miso = ioIn[1];
+            Bit#(8) nextB = { xipRxByte[6:0], miso };
+            xipRxByte <= nextB;
+            if (xipBit == 7) begin
+              Bit#(32) nextD = xipData;
+              case (xipByte)
+                0: nextD[7:0]   = nextB;
+                1: nextD[15:8]  = nextB;
+                2: nextD[23:16] = nextB;
+                3: nextD[31:24] = nextB;
+              endcase
+              xipData <= nextD;
+              xipBit  <= 0;
+              if (xipByte == 3) begin
+                xipSt <= XipTail;
+              end else begin
+                xipByte <= xipByte + 1;
+              end
+            end else begin
+              xipBit <= xipBit + 1;
+            end
+          end
+        endcase
+      end
+    end
+  endrule
+
+  rule xip_tail (cfg.xip && xipSt == XipTail);
+    if (xipDiv != 0) xipDiv <= xipDiv - 1;
+    else begin
+      xipAnsV <= True;
+      xipAnsR <= regOk(xipData);
+      xipSt   <= XipRespond;
+    end
+  endrule
+
+  rule xip_finish (xipSt == XipRespond && xipAnsV);
+    xipAnsV <= False;
+    xipSt   <= XipIdle;
+  endrule
+
+  Bool xipBusActive = cfg.xip && (xipSt != XipIdle && xipSt != XipRespond);
+  Bool xipSckEn     = cfg.xip && (xipSt == XipCmd || xipSt == XipAddr || xipSt == XipDummy || xipSt == XipData);
+  Bit#(1) xipMosi   = (xipSt == XipCmd) ? xipCmdSh[7] : ((xipSt == XipAddr) ? xipAddrSh[31] : 0);
 
   // swacc：软件读过 rxdata 就弹一个
   rule pop (r.rxdata_data_rd && rxq.notEmpty);
@@ -262,20 +411,32 @@ module mkSpi#(SpiCfg cfg)(SpiIfc#(aw, dw, fifoDepth, csWidth, lines))
     endmethod
   endinterface
   interface SpiPins pins;
-    method Bit#(1) sck = (st == Xfer) ? (r.sckmode_pol ^ r.sckmode_pha ^ phase)
-                                      : r.sckmode_pol;
+    method Bit#(1) sck = xipBusActive
+        ? (xipSckEn ? (r.sckmode_pol ^ r.sckmode_pha ^ pack(xipHalf)) : r.sckmode_pol)
+        : ((st == Xfer) ? (r.sckmode_pol ^ r.sckmode_pha ^ phase) : r.sckmode_pol);
     // 表 73 与 19.7：非活动电平由 csdef 给；OFF 时硬件不碰，引脚停在 csdef 上，
     // 软件改 csdef 就能自己控片选
-    method Bit#(csWidth) cs_n = (csOn && r.csmode != 3) ? csAct : r.csdef;
+    method Bit#(csWidth) cs_n = xipBusActive
+        ? (r.csdef ^ (1 << r.csid))
+        : ((csOn && r.csmode != 3) ? csAct : r.csdef);
     // 高位先出取顶上 nl 位，低位先出取底下 nl 位；单线只驱 IO0
-    method Bit#(TMax#(2, lines)) io_o = ioOutVal;
-    // 共享一组 IO 时收方向要全放开，否则主机与从机对着驱动；单线只驱 MOSI
-    method Bit#(TMax#(2, lines)) io_oe = multi ? (recvOnly ? 0 : '1) : 1;
+    method Bit#(TMax#(2, lines)) io_o = xipBusActive ? zeroExtend(xipMosi) : ioOutVal;
+    // 共享一组 IO 时收方向要全放开，否则主机与从机对着驱动；单线只驱 MOSI；XIP 时固定单线仅驱 IO0
+    method Bit#(TMax#(2, lines)) io_oe = xipBusActive ? zeroExtend(1'b1) : (multi ? (recvOnly ? 0 : '1) : 1);
     method Action io_i(Bit#(TMax#(2, lines)) v); ioIn._write(v); endmethod
   endinterface
   interface SpiDmaPins dma;
     method Bit#(1) tx_req = pack(cfg.dmaReq && txLevel < zeroExtend(r.txmark));
     method Bit#(1) rx_req = pack(cfg.dmaReq && rxLevel > zeroExtend(r.rxmark));
+  endinterface
+  interface RegTarget xip;
+    method Action req(Bool valid, RegReq#(24, 32) q);
+      xipV._write(valid);
+      xipQ._write(q);
+    endmethod
+    method Bool ready = xipCanRun;
+    method Bool rspValid = xipAnsV;
+    method RegRsp#(32) rsp = xipAnsR;
   endinterface
   // 与喂给 ip 的是同一个表达式
   method Bool irq = ((r.ie_txwm == 1) && (txLevel < zeroExtend(r.txmark) || swIrq[0] == 1))
